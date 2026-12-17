@@ -6,9 +6,10 @@ struct MapRouteView: UIViewRepresentable {
     let userLocation: CLLocation?
     let route: ActiveRoute?
     let isNavigating: Bool
+    var onLongPressCoordinate: ((CLLocationCoordinate2D) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(onLongPressCoordinate: onLongPressCoordinate)
     }
 
     func makeUIView(context: Context) -> MKMapView {
@@ -18,11 +19,20 @@ struct MapRouteView: UIViewRepresentable {
         mapView.showsCompass = true
         mapView.showsScale = true
         mapView.pointOfInterestFilter = .includingAll
+
+        let longPress = UILongPressGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleLongPress(_:))
+        )
+        longPress.minimumPressDuration = 0.5
+        mapView.addGestureRecognizer(longPress)
+
         return mapView
     }
 
     func updateUIView(_ mapView: MKMapView, context: Context) {
         let coordinator = context.coordinator
+        coordinator.onLongPressCoordinate = onLongPressCoordinate
 
         // Initial camera snap to user's location once before any route is loaded.
         if !coordinator.hasCenteredOnUser, let userLocation, route == nil {
@@ -75,6 +85,18 @@ struct MapRouteView: UIViewRepresentable {
     final class Coordinator: NSObject, MKMapViewDelegate {
         var hasCenteredOnUser = false
         var lastRouteFingerprint = ""
+        var onLongPressCoordinate: ((CLLocationCoordinate2D) -> Void)?
+
+        init(onLongPressCoordinate: ((CLLocationCoordinate2D) -> Void)?) {
+            self.onLongPressCoordinate = onLongPressCoordinate
+        }
+
+        @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began, let mapView = gesture.view as? MKMapView else { return }
+            let point = gesture.location(in: mapView)
+            let coordinate = mapView.convert(point, toCoordinateFrom: mapView)
+            onLongPressCoordinate?(coordinate)
+        }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             if let polyline = overlay as? MKPolyline {

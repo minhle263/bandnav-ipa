@@ -79,6 +79,13 @@ struct SettingsView: View {
                         Label("Test gửi thông báo lên Mi Band 8 (5 giây)", systemImage: "applewatch.radiowaves.left.and.right")
                     }
 
+                    Button {
+                        navManager.runHomeDemoSequence()
+                        testFeedbackMessage = "Đã hẹn 3 ngã rẽ (5s, 13s, 21s) — khóa màn hình iPhone ngay để xem Mi Band 8 rung liên tiếp!"
+                    } label: {
+                        Label("Test 3 ngã rẽ liên tiếp (khóa máy xem ở nhà)", systemImage: "repeat.circle")
+                    }
+
                     if let testFeedbackMessage {
                         Text(testFeedbackMessage)
                             .font(.caption)
@@ -96,6 +103,7 @@ struct SettingsView: View {
                         Label("2. Cài đặt iPhone → Thông báo → BandNav → Hiển thị bản xem trước: Luôn luôn.", systemImage: "checkmark.circle")
                         Label("3. Cài đặt iPhone → Quyền riêng tư → Định vị → BandNav → Luôn luôn.", systemImage: "checkmark.circle")
                         Label("4. App Mi Fitness → Thiết bị → Thông báo ứng dụng → bật mục Khác (Other).", systemImage: "checkmark.circle")
+                        Label("5. Trong Mi Fitness → Thông báo ứng dụng → TẮT \"Chỉ nhận khi màn hình khóa\" nếu muốn Band 8 rung cả khi đang mở khóa iPhone.", systemImage: "checkmark.circle")
                     }
                     .font(.caption)
                     .foregroundColor(.secondary)

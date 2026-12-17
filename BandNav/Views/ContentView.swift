@@ -12,7 +12,12 @@ struct ContentView: View {
             MapRouteView(
                 userLocation: navManager.userLocation,
                 route: navManager.activeRoute,
-                isNavigating: navManager.isNavigating
+                isNavigating: navManager.isNavigating,
+                onLongPressCoordinate: { coord in
+                    Task {
+                        await navManager.selectDestinationOnMap(coordinate: coord)
+                    }
+                }
             )
             .ignoresSafeArea()
 
@@ -146,6 +151,13 @@ struct ContentView: View {
             .padding(16)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
             .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
+        } else {
+            Text("Mẹo: Chạm giữ lên bản đồ để chọn điểm đến nhanh")
+                .font(.caption.weight(.medium))
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
         }
     }
 
@@ -255,9 +267,9 @@ struct ContentView: View {
                     Button {
                         navManager.resendCurrentStepToBand()
                     } label: {
-                        Label("Gửi lại", systemImage: "bell.badge.fill")
+                        Label("Gửi Band (5s)", systemImage: "bell.badge.fill")
                             .font(.caption.weight(.semibold))
-                            .frame(width: 96)
+                            .frame(width: 108)
                             .padding(.vertical, 9)
                             .background(Color.accentColor.opacity(0.18), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
@@ -269,7 +281,7 @@ struct ContentView: View {
                     } label: {
                         Label("Tính lại", systemImage: "arrow.clockwise")
                             .font(.caption.weight(.semibold))
-                            .frame(width: 96)
+                            .frame(width: 108)
                             .padding(.vertical, 9)
                             .background(Color.secondary.opacity(0.16), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }

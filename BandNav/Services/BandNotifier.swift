@@ -51,6 +51,25 @@ final class BandNotifier {
         center.add(request) { _ in }
     }
 
+    func sendScheduledDemoAlert(title: String, body: String, delaySeconds: TimeInterval) {
+        let center = UNUserNotificationCenter.current()
+
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        if #available(iOS 15.0, *) {
+            content.interruptionLevel = .timeSensitive
+        }
+
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(0.5, delaySeconds), repeats: false)
+        let id = "bandnav.demo.\(UUID().uuidString)"
+        sentIdentifiers.append(id)
+
+        let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
+        center.add(request) { _ in }
+    }
+
     func sendTestNotification(delaySeconds: TimeInterval = 5) {
         let formatted = BandFormatter.formatNotification(
             maneuver: .turnRight,

@@ -2,6 +2,7 @@ import Foundation
 import CoreLocation
 import Combine
 import SwiftUI
+import UIKit
 
 @MainActor
 final class NavigationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
@@ -124,6 +125,50 @@ final class NavigationManager: NSObject, ObservableObject, CLLocationManagerDele
         }
     }
 
+    func selectDestinationOnMap(coordinate: CLLocationCoordinate2D) async {
+        errorMessage = nil
+        statusMessage = nil
+        isLoadingRoute = true
+        defer { isLoadingRoute = false }
+
+        guard let origin = userLocation?.coordinate else {
+            errorMessage = "Chưa lấy được vị trí GPS hiện tại. Hãy bật Định vị và đợi vài giây."
+            locationManager.requestAlwaysAuthorization()
+            locationManager.startUpdatingLocation()
+            return
+        }
+
+        var placeName = "Điểm ghim trên bản đồ"
+        let geocoder = CLGeocoder()
+        if let placemarks = try? await geocoder.reverseGeocodeLocation(
+            CLLocation(latitude: coordinate.latitude, longitude: coordinate.longitude)
+        ), let first = placemarks.first {
+            let candidate = first.thoroughfare ?? first.name ?? first.subLocality
+            if let candidate, !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                placeName = candidate
+            }
+        }
+
+        do {
+            let effectiveProvider = resolveEffectiveProvider()
+            let route = try await RoutingService.fetchRoute(
+                origin: origin,
+                destination: coordinate,
+                destinationName: placeName,
+                provider: effectiveProvider,
+                vehicle: vehicle,
+                googleApiKey: googleApiKey
+            )
+            activeRoute = route
+            currentStepIndex = 0
+            firedMilestones.removeAll()
+            recalculateMetrics(from: CLLocation(latitude: origin.latitude, longitude: origin.longitude))
+            updateLivePreviewStrings()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     func startNavigation() {
         guard let route = activeRoute, !route.steps.isEmpty else { return }
 
@@ -147,7 +192,11 @@ final class NavigationManager: NSObject, ObservableObject, CLLocationManagerDele
 
         // Pre-mark any milestones already larger than starting turn distance so we don't duplicate alerts
         markPassedMilestones(currentDistance: distanceToCurrentTurn)
-        sendCurrentTurnAlert()
+        let delay: TimeInterval = (UIApplication.shared.applicationState == .active) ? 5 : 0
+        sendCurrentTurnAlert(delaySeconds: delay)
+        if delay > 0 {
+            statusMessage = "Đã hẹn gửi lên Mi Band sau 5 giây — bấm khóa màn hình iPhone ngay!"
+        }
 
         if enableMusicWidget {
             startMusicWidgetBridge()
@@ -164,11 +213,51 @@ final class NavigationManager: NSObject, ObservableObject, CLLocationManagerDele
     }
 
     func resendCurrentStepToBand() {
-        updateLivePreviewStrings()
-        BandNotifier.shared.sendNavigationAlert(title: previewTitle, body: previewBody)
-        if enableMusicWidget {
-            NowPlayingBridge.shared.update(title: previewMusicTitle, artist: previewMusicArtist)
+        let delay: TimeInterval = (UIApplication.shared.applicationState == .active) ? 5 : 0
+        sendCurrentTurnAlert(delaySeconds: delay)
+        if delay > 0 {
+            statusMessage = "Đã hẹn gửi lại lên Mi Band sau 5 giây — khóa màn hình ngay!"
         }
+    }
+
+    func runHomeDemoSequence() {
+        BandNotifier.shared.clearAllAlerts()
+
+        let demoSamples: [(ManeuverType, Double, String, Double, Double)]
+        if let route = activeRoute, !route.steps.isEmpty {
+            var built: [(ManeuverType, Double, String, Double, Double)] = []
+            let count = min(3, route.steps.count)
+            for idx in 0..<count {
+                let step = route.steps[idx]
+                let upcomingManeuver = (idx + 1 < route.steps.count) ? route.steps[idx + 1].maneuver : .arrive
+                let upcomingStreet = (idx + 1 < route.steps.count) ? route.steps[idx + 1].streetName : route.destinationName
+                built.append((upcomingManeuver, step.distanceMeters, upcomingStreet, route.totalDistanceMeters, route.totalDurationSeconds))
+            }
+            demoSamples = built
+        } else {
+            demoSamples = [
+                (.turnRight, 200, "Đường Nguyễn Huệ", 2300, 360),
+                (.turnRight, 50, "Đường Nguyễn Huệ", 2150, 330),
+                (.straight, 100, "Đường Lê Lợi", 1800, 300)
+            ]
+        }
+
+        let delays: [TimeInterval] = [5, 13, 21]
+        for (idx, sample) in demoSamples.enumerated() where idx < delays.count {
+            let formatted = BandFormatter.formatNotification(
+                maneuver: sample.0,
+                distanceToTurnMeters: sample.1,
+                streetName: sample.2,
+                remainingDistanceMeters: sample.3,
+                remainingSeconds: sample.4
+            )
+            BandNotifier.shared.sendScheduledDemoAlert(
+                title: formatted.title,
+                body: formatted.body,
+                delaySeconds: delays[idx]
+            )
+        }
+        statusMessage = "Đã hẹn 3 ngã rẽ (5s, 13s, 21s) — bấm khóa màn hình iPhone ngay để xem Mi Band 8 rung!"
     }
 
     func rerouteNow() async {
@@ -347,9 +436,9 @@ final class NavigationManager: NSObject, ObservableObject, CLLocationManagerDele
         }
     }
 
-    private func sendCurrentTurnAlert() {
+    private func sendCurrentTurnAlert(delaySeconds: TimeInterval = 0) {
         updateLivePreviewStrings()
-        BandNotifier.shared.sendNavigationAlert(title: previewTitle, body: previewBody)
+        BandNotifier.shared.sendNavigationAlert(title: previewTitle, body: previewBody, delaySeconds: delaySeconds)
         if enableMusicWidget {
             lastNowPlayingMeters = distanceToCurrentTurn
             NowPlayingBridge.shared.update(title: previewMusicTitle, artist: previewMusicArtist)
