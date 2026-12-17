@@ -20,6 +20,8 @@ enum LinkParserError: LocalizedError {
 }
 
 enum GoogleMapsLinkParser {
+    private static let desktopSafariUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+
     static func parse(_ rawInput: String, near userLocation: CLLocationCoordinate2D?) async throws -> (name: String, coordinate: CLLocationCoordinate2D) {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -34,8 +36,18 @@ enum GoogleMapsLinkParser {
             return (name: "Điểm đã chọn", coordinate: directCoord)
         }
 
-        // 2. URL input (including maps.app.goo.gl / goo.gl/maps short links)
+        // 2. URL input (direct Google Maps URL or maps.app.goo.gl short link)
         if let extractedURL = extractFirstURL(from: trimmed) {
+            // Fast path: check if the pasted URL itself already contains coordinates / geocode
+            if let directParsed = parseGoogleMapsURLString(extractedURL.absoluteString, fallbackHTML: nil) {
+                return directParsed
+            }
+            if let directDecoded = extractedURL.absoluteString.removingPercentEncoding,
+               directDecoded != extractedURL.absoluteString,
+               let directParsed = parseGoogleMapsURLString(directDecoded, fallbackHTML: nil) {
+                return directParsed
+            }
+
             let resolved = await resolveRedirects(for: extractedURL)
 
             // Scan every captured URL hop (raw + percent-decoded) before touching HTML
@@ -50,10 +62,16 @@ enum GoogleMapsLinkParser {
                 }
             }
 
-            // Scan final HTML body as well
-            if let html = resolved.htmlSnippet,
-               let parsed = parseGoogleMapsURLString(resolved.urls.last ?? extractedURL.absoluteString, fallbackHTML: html) {
-                return parsed
+            // Scan final HTML body as well (including embedded maps URLs)
+            if let html = resolved.htmlSnippet {
+                if let parsed = parseGoogleMapsURLString(resolved.urls.last ?? extractedURL.absoluteString, fallbackHTML: html) {
+                    return parsed
+                }
+                for embeddedURL in extractEmbeddedGoogleMapsURLs(from: html) {
+                    if let parsed = parseGoogleMapsURLString(embeddedURL, fallbackHTML: nil) {
+                        return parsed
+                    }
+                }
             }
 
             // Never pass a raw http(s) URL to MKLocalSearch (which throws MKErrorDomain 4).
@@ -72,9 +90,12 @@ enum GoogleMapsLinkParser {
                 }
             }
 
-            let finalHost = URL(string: resolved.urls.last ?? "")?.host ?? extractedURL.host ?? "unknown"
-            let titleDiag = candidates.first.map { ", title: \($0.prefix(28))" } ?? ""
-            throw LinkParserError.locationNotFound(detail: "host: \(finalHost)\(titleDiag)")
+            let finalHost = resolved.urls.reversed()
+                .compactMap { URL(string: $0)?.host }
+                .first ?? extractedURL.host ?? "unknown"
+            let titleDiag = candidates.first.map { ", title: \($0.prefix(24))" } ?? ""
+            let errDiag = resolved.lastError.map { ", err: \($0.prefix(30))" } ?? ""
+            throw LinkParserError.locationNotFound(detail: "host: \(finalHost)\(titleDiag)\(errDiag)")
         }
 
         // 3. Plain text address search: try MKLocalSearch, then Nominatim fallback
@@ -87,7 +108,7 @@ enum GoogleMapsLinkParser {
         throw LinkParserError.locationNotFound(detail: nil)
     }
 
-    // MARK: - Redirect Chain Capture
+    // MARK: - Fast HEAD + Fallback GET Redirect Resolution
 
     private final class RedirectCaptureDelegate: NSObject, URLSessionTaskDelegate {
         private let lock = NSLock()
@@ -116,6 +137,9 @@ enum GoogleMapsLinkParser {
         ) {
             if let location = response.value(forHTTPHeaderField: "Location") {
                 record(location)
+                if let continueParam = extractQueryParam(named: "continue", from: location) {
+                    record(continueParam)
+                }
             }
             guard let nextURL = request.url else {
                 completionHandler(nil)
@@ -132,7 +156,7 @@ enum GoogleMapsLinkParser {
             let host = nextURL.host?.lowercased() ?? ""
             let alreadyHasMaps = snapshot().contains {
                 let lower = $0.lowercased()
-                return lower.contains("google.com/maps") || lower.contains("!3d") || lower.contains("@")
+                return lower.contains("google.com/maps") || lower.contains("geocode=") || lower.contains("!3d") || lower.contains("@")
             }
 
             if (host.contains("consent.google.") || host.contains("accounts.google.")) && alreadyHasMaps {
@@ -146,44 +170,76 @@ enum GoogleMapsLinkParser {
             }
 
             var forwarded = request
-            forwarded.setValue(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
-                forHTTPHeaderField: "User-Agent"
-            )
+            forwarded.setValue(desktopSafariUA, forHTTPHeaderField: "User-Agent")
             forwarded.setValue("vi-VN,vi;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
             completionHandler(forwarded)
         }
     }
 
-    private static func resolveRedirects(for url: URL) async -> (urls: [String], htmlSnippet: String?) {
+    private static func resolveRedirects(for url: URL) async -> (urls: [String], htmlSnippet: String?, lastError: String?) {
         let delegate = RedirectCaptureDelegate()
         delegate.record(url.absoluteString)
 
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForRequest = 10
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 12
-        request.setValue(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
-            forHTTPHeaderField: "User-Agent"
-        )
-        request.setValue("vi-VN,vi;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        var lastError: String?
+
+        // Pass 1: Fast HEAD request captures all 302 Location hops without downloading multi-MB Maps HTML.
+        var headRequest = URLRequest(url: url)
+        headRequest.httpMethod = "HEAD"
+        headRequest.timeoutInterval = 8
+        headRequest.setValue(desktopSafariUA, forHTTPHeaderField: "User-Agent")
+        headRequest.setValue("vi-VN,vi;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
 
         do {
-            let (data, response) = try await session.data(for: request)
-            if let finalURL = response.url?.absoluteString {
+            let (_, headResponse) = try await session.data(for: headRequest)
+            if let finalHeadURL = headResponse.url?.absoluteString {
+                delegate.record(finalHeadURL)
+                if let continueTarget = extractQueryParam(named: "continue", from: finalHeadURL) {
+                    delegate.record(continueTarget)
+                }
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+
+        // Check if HEAD already yielded coordinates before downloading full HTML.
+        for candidateURL in delegate.snapshot() {
+            if parseGoogleMapsURLString(candidateURL, fallbackHTML: nil) != nil {
+                return (delegate.snapshot(), nil, lastError)
+            }
+            if let decoded = candidateURL.removingPercentEncoding,
+               decoded != candidateURL,
+               parseGoogleMapsURLString(decoded, fallbackHTML: nil) != nil {
+                return (delegate.snapshot(), nil, lastError)
+            }
+        }
+
+        // Pass 2: Fallback GET request for HTML metadata / JS redirects.
+        let getTargetURL = delegate.snapshot().reversed().compactMap { URL(string: $0) }.first ?? url
+        var getRequest = URLRequest(url: getTargetURL)
+        getRequest.httpMethod = "GET"
+        getRequest.timeoutInterval = 12
+        getRequest.setValue(desktopSafariUA, forHTTPHeaderField: "User-Agent")
+        getRequest.setValue("vi-VN,vi;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+
+        do {
+            let (data, getResponse) = try await session.data(for: getRequest)
+            if let finalURL = getResponse.url?.absoluteString {
                 delegate.record(finalURL)
                 if let continueTarget = extractQueryParam(named: "continue", from: finalURL) {
                     delegate.record(continueTarget)
                 }
             }
             let html = String(data: data, encoding: .utf8)
-            return (delegate.snapshot(), html)
+                ?? String(data: data, encoding: .isoLatin1)
+                ?? String(decoding: data, as: UTF8.self)
+            return (delegate.snapshot(), html, nil)
         } catch {
-            return (delegate.snapshot(), nil)
+            return (delegate.snapshot(), nil, lastError ?? error.localizedDescription)
         }
     }
 
@@ -202,22 +258,33 @@ enum GoogleMapsLinkParser {
 
     private static func parseGoogleMapsURLString(_ urlString: String, fallbackHTML: String?) -> (name: String, coordinate: CLLocationCoordinate2D)? {
         let placeName = extractPlaceName(from: urlString)
-            ?? extractPlaceNameFromQuery(urlString)
+            ?? extractShortPlaceTitleFromQuery(urlString)
             ?? extractMetaContent(from: fallbackHTML).first
             ?? "Điểm đến Google Maps"
 
+        // Priority 1: Exact pin coordinates (!3d...!4d...)
+        if let coord = extractCoordinates(from: urlString, pattern: #"(?:!|%21)3d(-?\d+\.\d+)(?:!|%21)4d(-?\d+\.\d+)"#) {
+            return (placeName, coord)
+        }
+
+        // Priority 2: Google Maps directions geocode= Base64 protobuf (contains exact destination lat/lng)
+        if let geocodeCoord = extractDestinationFromGeocode(in: urlString) {
+            return (placeName, geocodeCoord)
+        }
+
+        // Priority 3: Standard URL coordinate parameters (note: excludes saddr= which is origin!)
         let urlPatterns = [
-            #"(?:!|%21)3d(-?\d+\.\d+)(?:!|%21)4d(-?\d+\.\d+)"#,
             #"(?:@|%40)(-?\d+\.\d+)(?:%252c|%2c|,)(-?\d+\.\d+)"#,
+            #"[?&]daddr=(-?\d+\.\d+)(?:%252c|%2c|,)(-?\d+\.\d+)"#,
             #"[?&](?:q|query|ll|destination|center|sll)=(-?\d+\.\d+)(?:%252c|%2c|,)(-?\d+\.\d+)"#
         ]
-
         for pattern in urlPatterns {
             if let coord = extractCoordinates(from: urlString, pattern: pattern) {
                 return (placeName, coord)
             }
         }
 
+        // Priority 4: HTML body patterns (staticmap, markers, initialization state)
         if let html = fallbackHTML {
             let htmlPatterns = [
                 #"(?:!|%21)3d(-?\d+\.\d+)(?:!|%21)4d(-?\d+\.\d+)"#,
@@ -237,6 +304,74 @@ enum GoogleMapsLinkParser {
         return nil
     }
 
+    private static func extractDestinationFromGeocode(in urlString: String) -> CLLocationCoordinate2D? {
+        guard let rawGeocode = extractQueryParam(named: "geocode", from: urlString, replacePlusWithSpace: false) else {
+            return nil
+        }
+
+        let decoded = rawGeocode.removingPercentEncoding ?? rawGeocode
+        let parts = decoded
+            .components(separatedBy: ";")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        // Directions links use "ORIGIN_GEOCODE;DESTINATION_GEOCODE" — take the last non-empty entry.
+        guard let lastPart = parts.last else { return nil }
+
+        var b64 = lastPart
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = b64.count % 4
+        if remainder != 0 {
+            b64 += String(repeating: "=", count: 4 - remainder)
+        }
+
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        let bytes = [UInt8](data)
+        guard bytes.count >= 10, bytes[0] == 0x15, bytes[5] == 0x1d else {
+            return nil
+        }
+
+        let latInt = readLittleEndianInt32(bytes, offset: 1)
+        let lngInt = readLittleEndianInt32(bytes, offset: 6)
+        let lat = Double(latInt) / 1_000_000.0
+        let lng = Double(lngInt) / 1_000_000.0
+
+        guard (-90...90).contains(lat), (-180...180).contains(lng), (lat != 0 || lng != 0) else {
+            return nil
+        }
+        return CLLocationCoordinate2D(latitude: lat, longitude: lng)
+    }
+
+    private static func readLittleEndianInt32(_ bytes: [UInt8], offset: Int) -> Int32 {
+        let b0 = UInt32(bytes[offset])
+        let b1 = UInt32(bytes[offset + 1]) << 8
+        let b2 = UInt32(bytes[offset + 2]) << 16
+        let b3 = UInt32(bytes[offset + 3]) << 24
+        return Int32(bitPattern: b0 | b1 | b2 | b3)
+    }
+
+    private static func extractEmbeddedGoogleMapsURLs(from html: String) -> [String] {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"https://(?:www\.google\.com/maps|maps\.google\.com)[^"'\s<>\\]+"#,
+            options: .caseInsensitive
+        ) else {
+            return []
+        }
+        let range = NSRange(html.startIndex..<html.endIndex, in: html)
+        let matches = regex.matches(in: html, options: [], range: range)
+        var urls: [String] = []
+        for match in matches.prefix(5) {
+            if let r = Range(match.range, in: html) {
+                let candidate = String(html[r]).replacingOccurrences(of: "&amp;", with: "&")
+                if !urls.contains(candidate) {
+                    urls.append(candidate)
+                }
+            }
+        }
+        return urls
+    }
+
     private static func extractCandidateQueries(rawInput: String, urls: [String], html: String?) -> [String] {
         var candidates: [String] = []
 
@@ -249,13 +384,23 @@ enum GoogleMapsLinkParser {
                   trimmed.lowercased() != "before you continue to google maps" else {
                 return
             }
-            // If formatted as "Place Name · Street Address", try street address first, then full text
+
+            // "Place Name · Street Address" -> try address part first
             if trimmed.contains(" · ") {
                 let parts = trimmed.components(separatedBy: " · ").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 if let addressPart = parts.last, !addressPart.isEmpty, !candidates.contains(addressPart) {
                     candidates.append(addressPart)
                 }
             }
+
+            // "Place Name, 300L Nguyễn Văn Đậu, ..." -> try street address after first comma too
+            if let commaIdx = trimmed.firstIndex(of: ",") {
+                let addressAfterComma = String(trimmed[trimmed.index(after: commaIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !addressAfterComma.isEmpty && !candidates.contains(addressAfterComma) {
+                    candidates.append(addressAfterComma)
+                }
+            }
+
             if !candidates.contains(trimmed) {
                 candidates.append(trimmed)
             }
@@ -270,7 +415,6 @@ enum GoogleMapsLinkParser {
             appendCandidate(metaText)
         }
 
-        // Check non-URL lines in multi-line shared text (e.g., "Tên địa điểm\nhttps://maps.app.goo.gl/...")
         let lines = rawInput
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -301,9 +445,22 @@ enum GoogleMapsLinkParser {
         return cleaned.isEmpty ? nil : cleaned
     }
 
+    private static func extractShortPlaceTitleFromQuery(_ urlString: String) -> String? {
+        guard let full = extractPlaceNameFromQuery(urlString) else { return nil }
+        if let commaIdx = full.firstIndex(of: ",") {
+            let short = String(full[..<commaIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !short.isEmpty {
+                return short
+            }
+        }
+        return full
+    }
+
     private static func extractPlaceNameFromQuery(_ urlString: String) -> String? {
-        let candidate = extractQueryParam(named: "q", from: urlString)
+        let candidate = extractQueryParam(named: "daddr", from: urlString)
+            ?? extractQueryParam(named: "q", from: urlString)
             ?? extractQueryParam(named: "query", from: urlString)
+            ?? extractQueryParam(named: "destination", from: urlString)
         guard let qValue = candidate else { return nil }
         if extractCoordinates(from: qValue, pattern: #"^\s*(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)\s*$"#) != nil {
             return nil
@@ -312,12 +469,26 @@ enum GoogleMapsLinkParser {
         return cleaned.isEmpty ? nil : cleaned
     }
 
-    private static func extractQueryParam(named name: String, from urlString: String) -> String? {
-        guard let components = URLComponents(string: urlString),
-              let value = components.queryItems?.first(where: { $0.name == name })?.value else {
+    private static func extractQueryParam(named name: String, from urlString: String, replacePlusWithSpace: Bool = true) -> String? {
+        if let components = URLComponents(string: urlString),
+           let value = components.queryItems?.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame })?.value {
+            return replacePlusWithSpace ? value.replacingOccurrences(of: "+", with: " ") : value
+        }
+
+        // Regex fallback if raw URL string contains unescaped characters that URLComponents rejects
+        let escapedName = NSRegularExpression.escapedPattern(for: name)
+        guard let regex = try? NSRegularExpression(pattern: "(?:[?&])\(escapedName)=([^&#]+)", options: .caseInsensitive) else {
             return nil
         }
-        return value.replacingOccurrences(of: "+", with: " ")
+        let range = NSRange(urlString.startIndex..<urlString.endIndex, in: urlString)
+        guard let match = regex.firstMatch(in: urlString, options: [], range: range),
+              match.numberOfRanges >= 2,
+              let valRange = Range(match.range(at: 1), in: urlString) else {
+            return nil
+        }
+        let rawVal = String(urlString[valRange])
+        let plusNormalized = replacePlusWithSpace ? rawVal.replacingOccurrences(of: "+", with: " ") : rawVal
+        return plusNormalized.removingPercentEncoding ?? plusNormalized
     }
 
     private static func extractMetaContent(from html: String?) -> [String] {
