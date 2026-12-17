@@ -204,8 +204,8 @@ final class NavigationManager: NSObject, ObservableObject, CLLocationManagerDele
 
     private func resolveEffectiveProvider() -> RoutingProvider {
         if provider == .googleRoutes && googleApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            statusMessage = "Chưa nhập Google API Key — đang tạm dùng Apple MapKit."
-            return .appleMapKit
+            statusMessage = "Chưa nhập Google API Key — đang tạm dùng OSRM miễn phí."
+            return .osrm
         }
         return provider
     }

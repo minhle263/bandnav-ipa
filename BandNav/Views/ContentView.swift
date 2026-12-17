@@ -175,7 +175,7 @@ struct ContentView: View {
 
                 Spacer()
 
-                Text(route.providerUsed == .googleRoutes ? "Google" : "Apple")
+                Text(providerBadgeTitle(route.providerUsed))
                     .font(.caption2.weight(.bold))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
@@ -314,5 +314,16 @@ struct ContentView: View {
 
     private func hideKeyboard() {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    private func providerBadgeTitle(_ provider: RoutingProvider) -> String {
+        switch provider {
+        case .googleRoutes:
+            return "Google"
+        case .osrm:
+            return "OSRM"
+        case .appleMapKit:
+            return "Apple"
+        }
     }
 }

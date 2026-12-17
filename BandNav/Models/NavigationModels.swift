@@ -3,6 +3,7 @@ import CoreLocation
 
 enum RoutingProvider: String, CaseIterable, Identifiable {
     case googleRoutes = "googleRoutes"
+    case osrm = "osrm"
     case appleMapKit = "appleMapKit"
 
     var id: String { rawValue }
@@ -11,6 +12,8 @@ enum RoutingProvider: String, CaseIterable, Identifiable {
         switch self {
         case .googleRoutes:
             return "Google Routes API (Xe máy / Đường VN)"
+        case .osrm:
+            return "OSRM / OpenStreetMap (Miễn phí, không cần Key)"
         case .appleMapKit:
             return "Apple MapKit (Miễn phí, không cần Key)"
         }
@@ -133,6 +136,34 @@ enum ManeuverType: String, CaseIterable {
         }
         if lower.contains("đích") || lower.contains("destination") || lower.contains("arrive") {
             return .arrive
+        }
+        return .straight
+    }
+
+    static func fromOSRM(type: String?, modifier: String?) -> ManeuverType {
+        let t = (type ?? "").lowercased()
+        let m = (modifier ?? "").lowercased()
+
+        if t == "arrive" {
+            return .arrive
+        }
+        if t == "roundabout" || t == "rotary" || t == "exit roundabout" || t == "exit rotary" {
+            return .roundabout
+        }
+        if m.contains("uturn") {
+            return .uTurn
+        }
+        if m.contains("slight right") {
+            return .slightRight
+        }
+        if m.contains("slight left") {
+            return .slightLeft
+        }
+        if m.contains("right") {
+            return .turnRight
+        }
+        if m.contains("left") {
+            return .turnLeft
         }
         return .straight
     }

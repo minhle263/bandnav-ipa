@@ -66,7 +66,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Dẫn đường")
                 } footer: {
-                    Text("Nếu chọn Google Routes nhưng chưa nhập Key, app tự dùng Apple MapKit để bạn test ngay.")
+                    Text("Chọn OSRM hoặc Apple MapKit để dùng miễn phí ngay mà không cần Google Cloud Billing hay API Key.")
                 }
 
                 Section {

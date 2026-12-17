@@ -44,6 +44,13 @@ enum RoutingService {
                 vehicle: vehicle,
                 apiKey: trimmedKey
             )
+        case .osrm:
+            return try await fetchOSRMRoute(
+                origin: origin,
+                destination: destination,
+                destinationName: destinationName,
+                vehicle: vehicle
+            )
         case .appleMapKit:
             return try await fetchAppleMapKitRoute(
                 origin: origin,
@@ -178,6 +185,109 @@ enum RoutingService {
             polylineCoordinates: polyline,
             steps: parsedSteps,
             providerUsed: .googleRoutes
+        )
+    }
+
+    // MARK: - OSRM (Free OpenStreetMap Routing)
+
+    private static func fetchOSRMRoute(
+        origin: CLLocationCoordinate2D,
+        destination: CLLocationCoordinate2D,
+        destinationName: String,
+        vehicle: TravelVehicle
+    ) async throws -> ActiveRoute {
+        let profile = (vehicle == .walking) ? "foot" : "driving"
+        let urlString = "https://router.project-osrm.org/route/v1/\(profile)/\(origin.longitude),\(origin.latitude);\(destination.longitude),\(destination.latitude)?steps=true&geometries=polyline&overview=full"
+        guard let url = URL(string: urlString) else {
+            throw RoutingError.invalidResponse
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue("BandNav-iOS/1.0", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw RoutingError.invalidResponse
+        }
+
+        let decoded = try JSONDecoder().decode(OSRMResponse.self, from: data)
+        if httpResponse.statusCode != 200 || decoded.code != "Ok" {
+            if let message = decoded.message, !message.isEmpty {
+                throw RoutingError.apiError("OSRM: \(message)")
+            }
+            throw RoutingError.noRouteFound
+        }
+
+        guard let firstRoute = decoded.routes?.first else {
+            throw RoutingError.noRouteFound
+        }
+
+        var polyline = PolylineDecoder.decode(firstRoute.geometry ?? "")
+        if polyline.isEmpty {
+            polyline = [origin, destination]
+        }
+
+        let rawSteps = firstRoute.legs?.first?.steps ?? []
+        var parsedSteps: [RouteStep] = []
+        for idx in rawSteps.indices {
+            let step = rawSteps[idx]
+            let startCoord: CLLocationCoordinate2D
+            if let loc = step.maneuver?.location, loc.count >= 2 {
+                startCoord = CLLocationCoordinate2D(latitude: loc[1], longitude: loc[0])
+            } else {
+                startCoord = origin
+            }
+
+            let endCoord: CLLocationCoordinate2D
+            if idx + 1 < rawSteps.count, let nextLoc = rawSteps[idx + 1].maneuver?.location, nextLoc.count >= 2 {
+                endCoord = CLLocationCoordinate2D(latitude: nextLoc[1], longitude: nextLoc[0])
+            } else {
+                endCoord = destination
+            }
+
+            let maneuver = ManeuverType.fromOSRM(
+                type: step.maneuver?.type,
+                modifier: step.maneuver?.modifier
+            )
+            let rawName = (step.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let street = rawName.isEmpty ? destinationName : rawName
+
+            parsedSteps.append(
+                RouteStep(
+                    maneuver: maneuver,
+                    instruction: "\(maneuver.vietnameseTitle) • \(street)",
+                    streetName: street,
+                    distanceMeters: step.distance ?? 0,
+                    durationSeconds: step.duration ?? 0,
+                    startCoordinate: startCoord,
+                    endCoordinate: endCoord
+                )
+            )
+        }
+
+        if parsedSteps.isEmpty {
+            parsedSteps.append(
+                RouteStep(
+                    maneuver: .arrive,
+                    instruction: "Đi tới \(destinationName)",
+                    streetName: destinationName,
+                    distanceMeters: firstRoute.distance ?? 0,
+                    durationSeconds: firstRoute.duration ?? 0,
+                    startCoordinate: origin,
+                    endCoordinate: destination
+                )
+            )
+        }
+
+        return ActiveRoute(
+            destinationName: destinationName,
+            destinationCoordinate: destination,
+            totalDistanceMeters: firstRoute.distance ?? 0,
+            totalDurationSeconds: firstRoute.duration ?? 0,
+            polylineCoordinates: polyline,
+            steps: parsedSteps,
+            providerUsed: .osrm
         )
     }
 
@@ -344,4 +454,36 @@ private struct GoogleErrorEnvelope: Decodable {
 
 private struct GoogleAPIErrorDetail: Decodable {
     let message: String
+}
+
+// MARK: - OSRM Codable Models
+
+private struct OSRMResponse: Decodable {
+    let code: String?
+    let message: String?
+    let routes: [OSRMRoute]?
+}
+
+private struct OSRMRoute: Decodable {
+    let distance: Double?
+    let duration: Double?
+    let geometry: String?
+    let legs: [OSRMLeg]?
+}
+
+private struct OSRMLeg: Decodable {
+    let steps: [OSRMStep]?
+}
+
+private struct OSRMStep: Decodable {
+    let distance: Double?
+    let duration: Double?
+    let name: String?
+    let maneuver: OSRMManeuver?
+}
+
+private struct OSRMManeuver: Decodable {
+    let type: String?
+    let modifier: String?
+    let location: [Double]?
 }
