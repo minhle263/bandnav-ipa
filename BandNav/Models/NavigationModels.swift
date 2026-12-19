@@ -116,26 +116,21 @@ enum ManeuverType: String, CaseIterable {
 
     static func fromMapKitInstruction(_ text: String) -> ManeuverType {
         let lower = text.lowercased()
-        if lower.contains("vòng xuyến") || lower.contains("roundabout") || lower.contains("bùng binh") {
-            return .roundabout
-        }
-        if lower.contains("quay đầu") || lower.contains("u-turn") {
-            return .uTurn
-        }
-        if lower.contains("chếch phải") || lower.contains("slight right") || lower.contains("keep right") || lower.contains("đi chếch sang phải") {
-            return .slightRight
-        }
-        if lower.contains("chếch trái") || lower.contains("slight left") || lower.contains("keep left") || lower.contains("đi chếch sang trái") {
-            return .slightLeft
-        }
-        if lower.contains("rẽ phải") || lower.contains("turn right") || lower.contains("quẹo phải") {
-            return .turnRight
-        }
-        if lower.contains("rẽ trái") || lower.contains("turn left") || lower.contains("quẹo trái") {
-            return .turnLeft
-        }
-        if lower.contains("đích") || lower.contains("destination") || lower.contains("arrive") {
-            return .arrive
+        let rules: [(tokens: [String], maneuver: ManeuverType)] = [
+            (["vòng xuyến", "vòng xoay", "roundabout", "bùng binh"], .roundabout),
+            (["quay đầu", "quay xe", "u-turn", "uturn"], .uTurn),
+            // Check arrival before left/right so "Điểm đến nằm ở bên phải" maps to .arrive.
+            (["đích", "điểm đến", "destination", "arrive"], .arrive),
+            (["chếch phải", "chếch sang phải", "chếch về bên phải", "rẽ nhẹ sang phải", "rẽ nhẹ phải", "slight right", "keep right", "bear right", "bám làn phải", "đi bên phải"], .slightRight),
+            (["chếch trái", "chếch sang trái", "chếch về bên trái", "rẽ nhẹ sang trái", "rẽ nhẹ trái", "slight left", "keep left", "bear left", "bám làn trái", "đi bên trái"], .slightLeft),
+            (["rẽ phải", "rẽ sang phải", "rẽ ngoặt sang phải", "rẽ ngoặt phải", "quẹo phải", "ngoặt phải", "sang phải", "turn right", "sharp right", "take the right", "exit right"], .turnRight),
+            (["rẽ trái", "rẽ sang trái", "rẽ ngoặt sang trái", "rẽ ngoặt trái", "quẹo trái", "ngoặt trái", "sang trái", "turn left", "sharp left", "take the left", "exit left"], .turnLeft)
+        ]
+
+        for rule in rules {
+            if rule.tokens.contains(where: { lower.contains($0) }) {
+                return rule.maneuver
+            }
         }
         return .straight
     }
@@ -144,10 +139,13 @@ enum ManeuverType: String, CaseIterable {
         let t = (type ?? "").lowercased()
         let m = (modifier ?? "").lowercased()
 
+        if t == "depart" {
+            return .straight
+        }
         if t == "arrive" {
             return .arrive
         }
-        if t == "roundabout" || t == "rotary" || t == "exit roundabout" || t == "exit rotary" {
+        if t.contains("roundabout") || t.contains("rotary") {
             return .roundabout
         }
         if m.contains("uturn") {
@@ -167,6 +165,25 @@ enum ManeuverType: String, CaseIterable {
         }
         return .straight
     }
+
+    static func fromTurnAngle(_ signedDegrees: Double) -> ManeuverType {
+        if abs(signedDegrees) >= 145 {
+            return .uTurn
+        }
+        if signedDegrees >= 45 {
+            return .turnRight
+        }
+        if signedDegrees <= -45 {
+            return .turnLeft
+        }
+        if signedDegrees >= 22 {
+            return .slightRight
+        }
+        if signedDegrees <= -22 {
+            return .slightLeft
+        }
+        return .straight
+    }
 }
 
 struct RouteStep: Identifiable {
@@ -178,6 +195,7 @@ struct RouteStep: Identifiable {
     let durationSeconds: Double
     let startCoordinate: CLLocationCoordinate2D
     let endCoordinate: CLLocationCoordinate2D
+    let coordinates: [CLLocationCoordinate2D]
 }
 
 struct ActiveRoute {

@@ -80,7 +80,7 @@ enum RoutingService {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(apiKey, forHTTPHeaderField: "X-Goog-Api-Key")
         request.setValue(
-            "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.legs.steps.navigationInstruction,routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.startLocation.latLng,routes.legs.steps.endLocation.latLng",
+            "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.legs.steps.navigationInstruction,routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.startLocation.latLng,routes.legs.steps.endLocation.latLng,routes.legs.steps.polyline.encodedPolyline",
             forHTTPHeaderField: "X-Goog-FieldMask"
         )
 
@@ -140,13 +140,16 @@ enum RoutingService {
         let totalDuration = parseDurationSeconds(firstRoute.duration)
 
         let rawSteps = firstRoute.legs?.first?.steps ?? []
-        var parsedSteps: [RouteStep] = rawSteps.compactMap { step in
+        let parsedSteps: [RouteStep] = rawSteps.compactMap { step in
             let start = step.startLocation?.latLng.map {
                 CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
             } ?? origin
             let end = step.endLocation?.latLng.map {
                 CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
             } ?? destination
+
+            let decodedStepCoords = PolylineDecoder.decode(step.polyline?.encodedPolyline ?? "")
+            let coords = decodedStepCoords.count >= 2 ? decodedStepCoords : [start, end]
 
             let instruction = step.navigationInstruction?.instructions ?? ""
             let maneuver = ManeuverType.fromGoogleManeuver(step.navigationInstruction?.maneuver)
@@ -159,23 +162,19 @@ enum RoutingService {
                 distanceMeters: Double(step.distanceMeters ?? 0),
                 durationSeconds: parseDurationSeconds(step.staticDuration),
                 startCoordinate: start,
-                endCoordinate: end
+                endCoordinate: end,
+                coordinates: coords
             )
         }
 
-        if parsedSteps.isEmpty {
-            parsedSteps.append(
-                RouteStep(
-                    maneuver: .arrive,
-                    instruction: "Đi thẳng tới \(destinationName)",
-                    streetName: destinationName,
-                    distanceMeters: totalDistance,
-                    durationSeconds: totalDuration,
-                    startCoordinate: origin,
-                    endCoordinate: destination
-                )
-            )
-        }
+        let steps = normalizeSteps(
+            parsedSteps,
+            origin: origin,
+            destination: destination,
+            destinationName: destinationName,
+            totalDistance: totalDistance,
+            totalDuration: totalDuration
+        )
 
         return ActiveRoute(
             destinationName: destinationName,
@@ -183,7 +182,7 @@ enum RoutingService {
             totalDistanceMeters: totalDistance,
             totalDurationSeconds: totalDuration,
             polylineCoordinates: polyline,
-            steps: parsedSteps,
+            steps: steps,
             providerUsed: .googleRoutes
         )
     }
@@ -246,12 +245,15 @@ enum RoutingService {
                 endCoord = destination
             }
 
+            let decodedStepCoords = PolylineDecoder.decode(step.geometry ?? "")
+            let coords = decodedStepCoords.count >= 2 ? decodedStepCoords : [startCoord, endCoord]
+
             let maneuver = ManeuverType.fromOSRM(
                 type: step.maneuver?.type,
                 modifier: step.maneuver?.modifier
             )
             let rawName = (step.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let street = rawName.isEmpty ? destinationName : rawName
+            let street = (maneuver == .arrive || rawName.isEmpty) ? destinationName : rawName
 
             parsedSteps.append(
                 RouteStep(
@@ -261,24 +263,20 @@ enum RoutingService {
                     distanceMeters: step.distance ?? 0,
                     durationSeconds: step.duration ?? 0,
                     startCoordinate: startCoord,
-                    endCoordinate: endCoord
+                    endCoordinate: endCoord,
+                    coordinates: coords
                 )
             )
         }
 
-        if parsedSteps.isEmpty {
-            parsedSteps.append(
-                RouteStep(
-                    maneuver: .arrive,
-                    instruction: "Đi tới \(destinationName)",
-                    streetName: destinationName,
-                    distanceMeters: firstRoute.distance ?? 0,
-                    durationSeconds: firstRoute.duration ?? 0,
-                    startCoordinate: origin,
-                    endCoordinate: destination
-                )
-            )
-        }
+        let steps = normalizeSteps(
+            parsedSteps,
+            origin: origin,
+            destination: destination,
+            destinationName: destinationName,
+            totalDistance: firstRoute.distance ?? 0,
+            totalDuration: firstRoute.duration ?? 0
+        )
 
         return ActiveRoute(
             destinationName: destinationName,
@@ -286,7 +284,7 @@ enum RoutingService {
             totalDistanceMeters: firstRoute.distance ?? 0,
             totalDurationSeconds: firstRoute.duration ?? 0,
             polylineCoordinates: polyline,
-            steps: parsedSteps,
+            steps: steps,
             providerUsed: .osrm
         )
     }
@@ -315,42 +313,53 @@ enum RoutingService {
         let totalDistance = mkRoute.distance
         let totalDuration = mkRoute.expectedTravelTime
 
-        var steps: [RouteStep] = mkRoute.steps.compactMap { mkStep in
+        var rawSteps: [RouteStep] = []
+        for mkStep in mkRoute.steps {
             let instruction = mkStep.instructions.trimmingCharacters(in: .whitespacesAndNewlines)
-            if instruction.isEmpty && mkStep.distance < 10 {
-                return nil
+            if instruction.isEmpty && mkStep.distance < 2 {
+                continue
             }
             let stepCoords = extractCoordinates(from: mkStep.polyline)
             let startCoord = stepCoords.first ?? origin
             let endCoord = stepCoords.last ?? destination
-            let maneuver = ManeuverType.fromMapKitInstruction(instruction)
+            let coords = stepCoords.count >= 2 ? stepCoords : [startCoord, endCoord]
+
+            var maneuver = ManeuverType.fromMapKitInstruction(instruction)
+            let lowerInstruction = instruction.lowercased()
+            if let prevStep = rawSteps.last,
+               maneuver == .straight,
+               !lowerInstruction.contains("thẳng"),
+               !lowerInstruction.contains("straight"),
+               let angle = RouteGeometry.turnAngle(incoming: prevStep.coordinates, outgoing: coords),
+               abs(angle) >= 35 {
+                maneuver = ManeuverType.fromTurnAngle(angle)
+            }
+
             let street = extractStreetName(from: instruction, fallback: destinationName)
             let estimatedDuration = totalDistance > 0 ? totalDuration * (mkStep.distance / totalDistance) : 0
 
-            return RouteStep(
-                maneuver: maneuver,
-                instruction: instruction.isEmpty ? "Đi theo tuyến đường" : instruction,
-                streetName: street,
-                distanceMeters: mkStep.distance,
-                durationSeconds: estimatedDuration,
-                startCoordinate: startCoord,
-                endCoordinate: endCoord
-            )
-        }
-
-        if steps.isEmpty {
-            steps.append(
+            rawSteps.append(
                 RouteStep(
-                    maneuver: .arrive,
-                    instruction: "Đi tới \(destinationName)",
-                    streetName: destinationName,
-                    distanceMeters: totalDistance,
-                    durationSeconds: totalDuration,
-                    startCoordinate: origin,
-                    endCoordinate: destination
+                    maneuver: maneuver,
+                    instruction: instruction.isEmpty ? "Đi theo tuyến đường" : instruction,
+                    streetName: street,
+                    distanceMeters: mkStep.distance,
+                    durationSeconds: estimatedDuration,
+                    startCoordinate: startCoord,
+                    endCoordinate: endCoord,
+                    coordinates: coords
                 )
             )
         }
+
+        let steps = normalizeSteps(
+            rawSteps,
+            origin: origin,
+            destination: destination,
+            destinationName: destinationName,
+            totalDistance: totalDistance,
+            totalDuration: totalDuration
+        )
 
         return ActiveRoute(
             destinationName: destinationName,
@@ -364,6 +373,69 @@ enum RoutingService {
     }
 
     // MARK: - Helpers
+
+    /// Standardizes steps across providers so trailing zero-length arrivals are dropped and
+    /// consecutive non-turn straight street-name changes are merged into one clean leg.
+    private static func normalizeSteps(
+        _ rawSteps: [RouteStep],
+        origin: CLLocationCoordinate2D,
+        destination: CLLocationCoordinate2D,
+        destinationName: String,
+        totalDistance: Double,
+        totalDuration: Double
+    ) -> [RouteStep] {
+        var steps = rawSteps
+        while steps.count > 1,
+              let last = steps.last,
+              last.maneuver == .arrive,
+              last.distanceMeters < 2.0 {
+            steps.removeLast()
+        }
+
+        var merged: [RouteStep] = []
+        for (idx, step) in steps.enumerated() {
+            if idx > 0, step.maneuver == .straight, let prev = merged.last {
+                var combinedCoords = prev.coordinates
+                for pt in step.coordinates {
+                    if let lastPt = combinedCoords.last {
+                        if RouteGeometry.haversineDistance(from: lastPt, to: pt) > 0.5 {
+                            combinedCoords.append(pt)
+                        }
+                    } else {
+                        combinedCoords.append(pt)
+                    }
+                }
+                merged[merged.count - 1] = RouteStep(
+                    maneuver: prev.maneuver,
+                    instruction: prev.instruction,
+                    streetName: prev.streetName,
+                    distanceMeters: prev.distanceMeters + step.distanceMeters,
+                    durationSeconds: prev.durationSeconds + step.durationSeconds,
+                    startCoordinate: prev.startCoordinate,
+                    endCoordinate: step.endCoordinate,
+                    coordinates: combinedCoords
+                )
+            } else {
+                merged.append(step)
+            }
+        }
+
+        if merged.isEmpty {
+            merged.append(
+                RouteStep(
+                    maneuver: .arrive,
+                    instruction: "Đi tới \(destinationName)",
+                    streetName: destinationName,
+                    distanceMeters: totalDistance,
+                    durationSeconds: totalDuration,
+                    startCoordinate: origin,
+                    endCoordinate: destination,
+                    coordinates: [origin, destination]
+                )
+            )
+        }
+        return merged
+    }
 
     private static func extractCoordinates(from polyline: MKPolyline) -> [CLLocationCoordinate2D] {
         let count = polyline.pointCount
@@ -432,6 +504,7 @@ private struct GoogleStep: Decodable {
     let navigationInstruction: GoogleNavigationInstruction?
     let startLocation: GoogleLocationWrapper?
     let endLocation: GoogleLocationWrapper?
+    let polyline: GooglePolyline?
 }
 
 private struct GoogleNavigationInstruction: Decodable {
@@ -479,6 +552,7 @@ private struct OSRMStep: Decodable {
     let distance: Double?
     let duration: Double?
     let name: String?
+    let geometry: String?
     let maneuver: OSRMManeuver?
 }
 

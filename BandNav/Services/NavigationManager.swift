@@ -55,7 +55,8 @@ final class NavigationManager: NSObject, ObservableObject, CLLocationManagerDele
     @Published var previewMusicArtist: String = ""
 
     private let locationManager = CLLocationManager()
-    private let milestones = [300, 200, 100, 50, 30]
+    private let milestones = [50, 20]
+    private let milestoneTriggerLeadMeters: Double = 3.0
     private var firedMilestones: Set<Int> = []
     private var offRouteCount: Int = 0
     private var lastRerouteDate: Date = .distantPast
@@ -65,7 +66,7 @@ final class NavigationManager: NSObject, ObservableObject, CLLocationManagerDele
         super.init()
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
-        locationManager.distanceFilter = 5
+        locationManager.distanceFilter = kCLDistanceFilterNone
         locationManager.activityType = .automotiveNavigation
         locationManager.pausesLocationUpdatesAutomatically = false
         authorizationStatus = locationManager.authorizationStatus
@@ -236,9 +237,9 @@ final class NavigationManager: NSObject, ObservableObject, CLLocationManagerDele
             demoSamples = built
         } else {
             demoSamples = [
-                (.turnRight, 200, "Đường Nguyễn Huệ", 2300, 360),
-                (.turnRight, 50, "Đường Nguyễn Huệ", 2150, 330),
-                (.straight, 100, "Đường Lê Lợi", 1800, 300)
+                (.turnRight, 50, "Đường Nguyễn Huệ", 2300, 360),
+                (.turnRight, 20, "Đường Nguyễn Huệ", 2270, 355),
+                (.turnLeft, 50, "Đường Lê Lợi", 1800, 300)
             ]
         }
 
@@ -334,12 +335,17 @@ final class NavigationManager: NSObject, ObservableObject, CLLocationManagerDele
     }
 
     private func handleLocationUpdate(_ location: CLLocation) {
+        guard location.horizontalAccuracy >= 0 else { return }
         userLocation = location
         guard isNavigating, let route = activeRoute, !route.steps.isEmpty else { return }
+        guard location.horizontalAccuracy <= 65 else { return }
 
-        // Check off-route distance against route polyline
+        // Check off-route distance using point-to-segment distance along the route polyline
         if enableAutoReroute && Date().timeIntervalSince(lastRerouteDate) > 15 {
-            let deviation = minimumDistance(from: location, to: route.polylineCoordinates)
+            let deviation = RouteGeometry.project(
+                coordinate: location.coordinate,
+                onto: route.polylineCoordinates
+            ).perpendicularDistance
             if deviation > 55 {
                 offRouteCount += 1
                 if offRouteCount >= 2 {
@@ -354,10 +360,68 @@ final class NavigationManager: NSObject, ObservableObject, CLLocationManagerDele
             }
         }
 
-        // Check arrival at final destination
-        let destLoc = CLLocation(latitude: route.destinationCoordinate.latitude, longitude: route.destinationCoordinate.longitude)
-        let distToDest = location.distance(from: destLoc)
-        if distToDest <= 25 {
+        // Advance only after the rider has actually entered the next leg beyond the intersection.
+        let currProj = RouteGeometry.project(
+            coordinate: location.coordinate,
+            onto: route.steps[currentStepIndex].coordinates
+        )
+        var newStepIndex = currentStepIndex
+
+        if currentStepIndex + 1 < route.steps.count {
+            let cand = RouteGeometry.project(
+                coordinate: location.coordinate,
+                onto: route.steps[currentStepIndex + 1].coordinates
+            )
+            let minEntry = min(7.0, max(3.0, cand.totalLength * 0.25))
+            var headingBlocked = false
+            if location.speed >= 2.5 && location.course >= 0 && currProj.distanceToEnd > 5.0 {
+                if RouteGeometry.angularDifference(location.course, currProj.segmentBearing) <= 35.0
+                    && RouteGeometry.angularDifference(location.course, cand.segmentBearing) >= 55.0 {
+                    headingBlocked = true
+                }
+            }
+
+            if !headingBlocked
+                && cand.distanceFromStart >= minEntry
+                && cand.perpendicularDistance <= 28.0
+                && cand.perpendicularDistance <= currProj.perpendicularDistance + 4.0
+                && (currProj.distanceToEnd <= 14.0 || cand.perpendicularDistance + 4.0 < currProj.perpendicularDistance) {
+                newStepIndex = currentStepIndex + 1
+            }
+
+            var bestPerp = (newStepIndex == currentStepIndex + 1) ? cand.perpendicularDistance : currProj.perpendicularDistance
+            let recoveryEnd = min(route.steps.count, currentStepIndex + 6)
+            if currentStepIndex + 2 < recoveryEnd {
+                for j in (currentStepIndex + 2)..<recoveryEnd {
+                    let cj = RouteGeometry.project(
+                        coordinate: location.coordinate,
+                        onto: route.steps[j].coordinates
+                    )
+                    let mj = min(8.0, max(4.0, cj.totalLength * 0.30))
+                    if cj.distanceFromStart >= mj
+                        && cj.perpendicularDistance <= 22.0
+                        && cj.perpendicularDistance + 8.0 < bestPerp {
+                        newStepIndex = j
+                        bestPerp = cj.perpendicularDistance
+                    }
+                }
+            }
+        }
+
+        if newStepIndex != currentStepIndex {
+            currentStepIndex = newStepIndex
+            firedMilestones.removeAll()
+        }
+
+        recalculateMetrics(from: location)
+        updateLivePreviewStrings()
+
+        // Check arrival at final destination only when also near the end of remaining route distance.
+        let distToDest = RouteGeometry.haversineDistance(
+            from: location.coordinate,
+            to: route.destinationCoordinate
+        )
+        if distToDest <= 18 && remainingDistance <= 35 {
             let arrival = BandFormatter.formatNotification(
                 maneuver: .arrive,
                 distanceToTurnMeters: distToDest,
@@ -371,31 +435,17 @@ final class NavigationManager: NSObject, ObservableObject, CLLocationManagerDele
             isNavigating = false
             NowPlayingBridge.shared.stop()
             locationManager.allowsBackgroundLocationUpdates = false
+            locationManager.showsBackgroundLocationIndicator = false
             statusMessage = "Đã tới \(route.destinationName)!"
             return
         }
 
-        // Check if current step is completed and advance
-        let currentStep = route.steps[currentStepIndex]
-        let stepEndLoc = CLLocation(latitude: currentStep.endCoordinate.latitude, longitude: currentStep.endCoordinate.longitude)
-        let distToStepEnd = location.distance(from: stepEndLoc)
-
-        if distToStepEnd <= 25 && currentStepIndex + 1 < route.steps.count {
-            currentStepIndex += 1
-            firedMilestones.removeAll()
-            recalculateMetrics(from: location)
-            markPassedMilestones(currentDistance: distanceToCurrentTurn)
-            sendCurrentTurnAlert()
-            return
-        }
-
-        recalculateMetrics(from: location)
-        updateLivePreviewStrings()
-
-        // Fire milestone notification once per threshold
-        for milestone in milestones.sorted(by: >) {
-            if distanceToCurrentTurn <= Double(milestone) && !firedMilestones.contains(milestone) {
-                markPassedMilestones(currentDistance: distanceToCurrentTurn)
+        // Fire milestone notification up to 2 times per turn (50m and 20m).
+        let isApproachingArrival = (currentStepIndex + 1 >= route.steps.count)
+        let activeMilestones = isApproachingArrival ? [50] : milestones
+        for milestone in activeMilestones {
+            if distanceToCurrentTurn <= Double(milestone) + milestoneTriggerLeadMeters && !firedMilestones.contains(milestone) {
+                markPassedMilestones(currentDistance: distanceToCurrentTurn, in: activeMilestones)
                 sendCurrentTurnAlert()
                 break
             }
@@ -413,8 +463,11 @@ final class NavigationManager: NSObject, ObservableObject, CLLocationManagerDele
     private func recalculateMetrics(from location: CLLocation) {
         guard let route = activeRoute, currentStepIndex < route.steps.count else { return }
         let currentStep = route.steps[currentStepIndex]
-        let stepEnd = CLLocation(latitude: currentStep.endCoordinate.latitude, longitude: currentStep.endCoordinate.longitude)
-        distanceToCurrentTurn = location.distance(from: stepEnd)
+        let projection = RouteGeometry.project(
+            coordinate: location.coordinate,
+            onto: currentStep.coordinates
+        )
+        distanceToCurrentTurn = projection.distanceToEnd
 
         var futureDist: Double = 0
         var futureTime: Double = 0
@@ -426,12 +479,15 @@ final class NavigationManager: NSObject, ObservableObject, CLLocationManagerDele
         }
 
         remainingDistance = distanceToCurrentTurn + futureDist
-        let speedEstimate = max(4.0, currentStep.distanceMeters / max(1.0, currentStep.durationSeconds))
+        let stepLength = max(1.0, currentStep.distanceMeters)
+        let stepDuration = max(1.0, currentStep.durationSeconds)
+        let speedEstimate = max(4.0, stepLength / stepDuration)
         remainingSeconds = (distanceToCurrentTurn / speedEstimate) + futureTime
     }
 
-    private func markPassedMilestones(currentDistance: Double) {
-        for m in milestones where Double(m) >= currentDistance {
+    private func markPassedMilestones(currentDistance: Double, in activeMilestones: [Int]? = nil) {
+        let list = activeMilestones ?? milestones
+        for m in list where Double(m) + milestoneTriggerLeadMeters >= currentDistance {
             firedMilestones.insert(m)
         }
     }
@@ -479,16 +535,6 @@ final class NavigationManager: NSObject, ObservableObject, CLLocationManagerDele
         )
         previewMusicTitle = music.title
         previewMusicArtist = music.artist
-    }
-
-    private func minimumDistance(from location: CLLocation, to coordinates: [CLLocationCoordinate2D]) -> Double {
-        guard !coordinates.isEmpty else { return 0 }
-        var best = Double.greatestFiniteMagnitude
-        for coord in coordinates {
-            let d = location.distance(from: CLLocation(latitude: coord.latitude, longitude: coord.longitude))
-            if d < best { best = d }
-        }
-        return best
     }
 
     // MARK: - CLLocationManagerDelegate
